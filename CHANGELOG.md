@@ -5,6 +5,8 @@ builds the zip and creates a draft release.
 
 ## Unreleased
 
+- If the usual local port is already taken, the program picks a free port and rewrites `obs-overlay.html` in the settings folder. OBS should use that file as the Browser Source, so the address does not have to change. An explicit `--port`, and LAN access, still require the port you named and stop with a message if it is taken.
+- A second launch is recognised as this program and opens Settings. Another program listening on the usual port is no longer treated as a copy that is already running.
 - Linux (X11): the server runs from a checkout and captures keyboard, mouse and controllers (XInput2, SDL3 when installed, else `/dev/input/js*`).
   See "Linux" in the README for the packages, the X11 limit and device access.
 - Windows and Linux are released separately: `v…` tags build the Windows zip (as before), `linux-v…` tags build a Linux `.tar.gz` on a

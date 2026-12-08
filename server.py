@@ -29,6 +29,7 @@ import asyncio
 import collections
 import contextlib
 import ctypes
+import errno
 import hmac
 import ipaddress
 import json
@@ -42,8 +43,10 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.request
 from ctypes import wintypes as wt
 from pathlib import Path
 from urllib.parse import urlparse
@@ -1509,6 +1512,9 @@ LOOPBACK = {"127.0.0.1", "localhost", "[::1]", "::1"}
 LOOPBACK_ONLY = web.AppKey("loopback_only", bool)          # keys of the web application's shared state
 CONFIG = web.AppKey("config", config.Config)
 THEMES = web.AppKey("themes", themes.Themes)
+BOUND_PORT = web.AppKey("bound_port", int)                 # the port the listening socket actually got
+INSTANCE_TOKEN = web.AppKey("instance_token", str)         # ties /api/id to the redirect file this process wrote
+APP_ID = "input-overlay"                                   # what /api/id returns, so a stranger on the port is not "us"
 
 
 # --------------------------------------------------------------------------
@@ -1529,10 +1535,25 @@ FAIL_LIMIT, FAIL_WINDOW, FAIL_BLOCK = 10, 60.0, 300.0         # this many wrong 
 _failures, _blocked = {}, {}
 
 
+# The port OBS and Stream Deck are told about when the user has not chosen one.
+# Everywhere after startup uses the port the socket actually bound, so this number stays in one place.
+DEFAULT_PORT = 8765
+
+
+class _PortAction(argparse.Action):
+    """Remember that --port was typed. The default must not count: only an explicit port is a promise to stay on it."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.port = values
+        namespace.port_explicit = True
+
+
 def add_network_args(ap):
     """The options every way of starting the server shares."""
+    ap.set_defaults(port_explicit=False)
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (default: this PC only)")
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT, action=_PortAction,
+                    help="port to listen on (default: %(default)s). If you pass this and the port is taken, the program stops instead of choosing another.")
     ap.add_argument("--pad", type=int, default=None, help="controller index when several are connected (default: first)")
     ap.add_argument("--allow-lan", nargs="+", metavar="ADDRESS", default=None,
                     help="needed to listen on anything but this PC: the address(es) or network(s) allowed to connect, e.g. 192.168.1.50")
@@ -1653,6 +1674,20 @@ def local_addresses(host):
     return found
 
 
+async def api_id(request):
+    """Who is answering, on which port, and the OBS file that points here.
+
+    A second launch reads the redirect file and checks this. The token is the one written into that file, so a
+    different program (or another Windows user) that happens to be on the same port does not match.
+    """
+    try:
+        port = request.app[BOUND_PORT]
+        token = request.app[INSTANCE_TOKEN]
+    except KeyError:
+        raise web.HTTPServiceUnavailable(text="not ready") from None
+    return web.json_response({"app": APP_ID, "port": port, "token": token, "obsFile": obs_file_url()})
+
+
 async def api_lan(request):
     """How another PC reaches this one, with the secret. Only ever answered to this PC itself, never to the network."""
     ip = remote_ip(request)
@@ -1665,12 +1700,61 @@ async def api_lan(request):
                               "urls": [f"{scheme}://{h}:{LAN['port']}/?token={LAN['token']}" for h in local_addresses(LAN["host"])]})
 
 
+def split_host_header(value):
+    """(hostname, port or None) from a Host header. An IPv6 name keeps its brackets, so '[::1]' stays one piece."""
+    value = value or ""
+    if value.startswith("["):
+        name, sep, rest = value.partition("]")
+        if not sep:
+            return value, None
+        name = name + "]"
+        if rest.startswith(":") and rest[1:].isdigit():
+            return name, int(rest[1:])
+        return name, None
+    if value.count(":") == 1:
+        name, port = value.rsplit(":", 1)
+        if port.isdigit():
+            return name, int(port)
+    return value, None
+
+
+def bound_port_of(request):
+    """The port this process bound, or None when the caller has no listening socket (unit tests of the guard)."""
+    app = getattr(request, "app", None)
+    if app is None:
+        return None
+    try:
+        port = app[BOUND_PORT]
+    except KeyError:
+        return None
+    return port if isinstance(port, int) and port > 0 else None
+
+
+def opaque_document_navigation(request):
+    """The one request a local redirect file is allowed to make with an opaque origin.
+
+    OBS loads obs-overlay.html from disk, and that file navigates here. Current Chrome sends that top-level GET
+    with no Origin header at all (Sec-Fetch-Site: cross-site, Sec-Fetch-Mode: navigate, Sec-Fetch-Dest: document),
+    which this guard already allows. A browser that instead sends Origin: null for the file:// origin is the same
+    navigation. Only the overlay page itself is let through. /api/ and the WebSocket stay refused, so some other
+    site still cannot read keystrokes or switch presets.
+    """
+    if request.method not in ("GET", "HEAD"):
+        return False
+    if request.path not in ("/", "/index.html", "/settings", "/settings.html"):
+        return False
+    mode = request.headers.get("Sec-Fetch-Mode", "")
+    dest = request.headers.get("Sec-Fetch-Dest", "")
+    return mode in ("", "navigate") and dest in ("", "document")
+
+
 @web.middleware
 async def guard(request, handler):
     """Stop other websites from reading the keystroke stream or editing presets.
 
     A page on any origin can open ws://127.0.0.1:<port>, so reject cross-origin requests (Origin must match Host)
-    and, when bound to loopback, requests whose Host isn't loopback (DNS rebinding).
+    and, when bound to loopback, requests whose Host isn't loopback (DNS rebinding). Once we know the port we
+    actually bound, a Host header for any other port is refused too.
     """
     why = lan_verdict(remote_ip(request), supplied_token(request))
     if why:
@@ -1678,9 +1762,18 @@ async def guard(request, handler):
     host_header = request.headers.get("Host", "")
     origin = request.headers.get("Origin")
     if origin and urlparse(origin).netloc != host_header:
-        raise web.HTTPForbidden(text="cross-origin request refused")
+        # Origin: null is the opaque file:// origin, and only on the top-level page load described above.
+        if not (origin == "null" and opaque_document_navigation(request)):
+            raise web.HTTPForbidden(text="cross-origin request refused")
     if request.app[LOOPBACK_ONLY] and host_header.rsplit(":", 1)[0] not in LOOPBACK:
         raise web.HTTPForbidden(text="unexpected Host header")
+    bound = bound_port_of(request)
+    if bound is not None:
+        _name, port = split_host_header(host_header)
+        if port is None:
+            port = 443 if request.secure else 80
+        if port != bound:
+            raise web.HTTPForbidden(text="unexpected Host header")
     # Switching presets is a plain GET, so a web page could trigger it with an <img>. Browsers label such requests;
     # Stream Deck / curl / OBS don't send this header at all, so they are unaffected.
     # "same-site" (another program on localhost:<other port>) is refused too: only this page itself may call the API.
@@ -1748,8 +1841,24 @@ async def ws_handler(request):
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:\d{1,5})?$|^\[[0-9A-Fa-f:]+\](:\d{1,5})?$")
 
 
+def host_for_csp(request):
+    """The host connect-src may open a WebSocket to.
+
+    A Host header that matches HOST_RE is echoed (so localhost and [::1] work). When we know the bound port, that
+    port replaces whatever the header claimed, so a spoofed Host cannot widen connect-src onto a different port.
+    """
+    raw = request.host if HOST_RE.match(request.host or "") else "127.0.0.1"
+    bound = bound_port_of(request)
+    if not bound:
+        return raw
+    name, _port = split_host_header(raw)
+    if not name or not re.fullmatch(r"[A-Za-z0-9.\-]+|\[[0-9A-Fa-f:]+\]", name):
+        name = "127.0.0.1"
+    return f"{name}:{bound}"
+
+
 def page_csp(request, nonce):
-    host = request.host if HOST_RE.match(request.host or "") else "127.0.0.1"
+    host = host_for_csp(request)
     ws = "wss" if request.secure else "ws"
     return (f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
             f"font-src 'self' data:; connect-src 'self' {ws}://{host}; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; "
@@ -2021,27 +2130,309 @@ async def stuck_key_sweeper():
         looked_up = up_now
 
 
-async def main(args):
-    problem = lan_setup(args)
-    if problem:
-        raise SystemExit(problem)
-    hub.loop = asyncio.get_running_loop()
-    hub.queue = asyncio.Queue()
+# --------------------------------------------------------------------------
+# The port we actually got, and the local file OBS keeps as its Browser Source
+# --------------------------------------------------------------------------
+OBS_REDIRECT_NAME = "obs-overlay.html"
+# The redirect file carries this token; /api/id returns the same one. A program that merely listens on the port cannot guess it.
+_REDIRECT_URL = re.compile(r"(https?)://127\.0\.0\.1:(\d+)/")
+_REDIRECT_TOKEN = re.compile(r"input-overlay-token:([0-9a-fA-F]{16,})")
+_held_lock = None                              # the single-instance lock this process owns, released when the process exits
+_site_runner = None                            # kept alive so the listening server is not collected
 
-    def quiet_resets(loop, context):
-        """A browser or OBS dropping its connection makes Windows' asyncio log a ConnectionResetError traceback every time: nothing to act on."""
-        if not isinstance(context.get("exception"), ConnectionResetError):
-            loop.default_exception_handler(context)
-    hub.loop.set_exception_handler(quiet_resets)
 
-    if sys.platform == "win32":
-        keyboard.Listener(on_press=on_press, on_release=on_release, win32_event_filter=kb_filter).start()
-        mouse.Listener(on_click=on_click, on_scroll=on_scroll).start()
-        threading.Thread(target=raw_mouse_thread, daemon=True).start()
-    else:
-        threading.Thread(target=linux_input_thread, daemon=True).start()
-    threading.Thread(target=gamepad_thread, args=(args.pad,), daemon=True).start()
+def obs_redirect_path():
+    """The page OBS should load. It lives next to config.json, which is %APPDATA%\\InputOverlay on Windows."""
+    return config.APP_DIR / OBS_REDIRECT_NAME
 
+
+def obs_file_url():
+    """file:/// URL of the redirect page, the form OBS's Browser Source accepts."""
+    return obs_redirect_path().resolve().as_uri()
+
+
+def obs_redirect_html(port, scheme="http", token=""):
+    """A tiny page that sends the browser to the port this process bound, keeping the query string.
+
+    location.search is "" or "?preset=…&theme=…", so a pinned Browser Source still pins after the port moves.
+    The meta refresh is the fallback for a browser with JavaScript off; it cannot see the query, so it opens
+    whatever preset is active. The token comment is how a second launch recognises this process.
+    """
+    if scheme not in ("http", "https"):
+        scheme = "http"
+    port = int(port)
+    token = re.sub(r"[^0-9a-fA-F]", "", token)
+    base = f"{scheme}://127.0.0.1:{port}/"
+    return (
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n"
+        "<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        "<title>Input Overlay</title>\n"
+        f"<!-- input-overlay-token:{token} -->\n"
+        "<script>\n"
+        "  // OBS loads this file. The program rewrites it on every launch with the port it actually bound.\n"
+        "  // location.replace drops the file from history. The query (?preset=…, ?theme=…) and the hash are copied across.\n"
+        f"  location.replace(\"{base}\" + location.search + location.hash);\n"
+        "</script>\n"
+        f"<meta http-equiv=\"refresh\" content=\"0;url={base}\">\n"
+        "</head>\n"
+        "<body>\n"
+        f"<p><a href=\"{base}\">Open Input Overlay</a></p>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def write_obs_redirect(port, scheme="http", token=""):
+    """Write the redirect page atomically: a temp file in the same folder, then replace.
+
+    A reader never sees a half-written page, and a crash mid-write leaves the previous page in place.
+    """
+    path = obs_redirect_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    html = obs_redirect_html(port, scheme, token)
+    fd, tmp_name = tempfile.mkstemp(prefix=".obs-overlay-", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(html)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    return path
+
+
+def parse_obs_redirect(text):
+    """scheme, port and token from a redirect page, or None if it is not one of ours."""
+    if not text:
+        return None
+    url = _REDIRECT_URL.search(text)
+    token = _REDIRECT_TOKEN.search(text)
+    if not url or not token:
+        return None
+    return {"scheme": url.group(1), "port": int(url.group(2)), "token": token.group(1)}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A stranger on the probed port must not bounce us onto some other server that happens to answer."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def running_instance(tries=1, pause=0.05, timeout=0.4):
+    """Base URL of an Input Overlay that is already serving, or None.
+
+    The port comes from the redirect file, not from the default. The answer has to be our app id, the same token
+    the file carries, and the same port. Anything else (a closed port, a foreign program, another user's copy) is
+    not us.
+    """
+    for i in range(max(1, tries)):
+        found = _probe_instance(timeout)
+        if found:
+            return found
+        if i + 1 < tries:
+            time.sleep(pause)
+    return None
+
+
+def _probe_instance(timeout):
+    try:
+        text = obs_redirect_path().read_text(encoding="utf-8")
+    except OSError:
+        return None
+    info = parse_obs_redirect(text)
+    if not info:
+        return None
+    url = f"{info['scheme']}://127.0.0.1:{info['port']}/api/id"
+    handlers = [_NoRedirect]
+    if info["scheme"] == "https":
+        # The probe only checks that this PC's own server wrote the file. The certificate may be one the user made.
+        handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(url, timeout=timeout) as r:
+            data = json.loads(r.read(4096).decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("app") != APP_ID or data.get("token") != info["token"] or data.get("port") != info["port"]:
+        return None
+    return f"{info['scheme']}://127.0.0.1:{info['port']}"
+
+
+class InstanceLock:
+    """One running copy. A Windows named mutex, or a lock file everywhere else (tests run on Linux).
+
+    Held until the process exits, including a crash: the OS drops the mutex handle and the flock with the process.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.fd = None
+        self.mutex = None
+        self._kernel32 = None
+
+    def acquire(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            return self._acquire_mutex()
+        return self._acquire_flock()
+
+    def _acquire_flock(self):
+        import fcntl
+        self.fd = open(self.path, "a+")
+        try:
+            fcntl.flock(self.fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.fd.close()
+            self.fd = None
+            return False
+        self.fd.seek(0)
+        self.fd.truncate()
+        self.fd.write(str(os.getpid()))
+        self.fd.flush()
+        return True
+
+    def _acquire_mutex(self):
+        # Local\ is per logged-in session, so no administrator rights, and a second account can run its own copy.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+        kernel32.CreateMutexW.restype = wt.HANDLE
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+        handle = kernel32.CreateMutexW(None, True, "Local\\InputOverlay")
+        if not handle:
+            return True                               # the mutex could not be created; don't refuse to start
+        if ctypes.get_last_error() == 183:            # ERROR_ALREADY_EXISTS: another copy holds it
+            kernel32.CloseHandle(handle)
+            return False
+        self.mutex = handle
+        self._kernel32 = kernel32
+        return True
+
+    def release(self):
+        if self.fd is not None:
+            import fcntl
+            with contextlib.suppress(OSError):
+                fcntl.flock(self.fd.fileno(), fcntl.LOCK_UN)
+            self.fd.close()
+            self.fd = None
+        if self.mutex:
+            self._kernel32.CloseHandle(self.mutex)
+            self.mutex = None
+
+
+def claim_instance(wait_tries=25, pause=0.05):
+    """'open' and a base URL if we are already serving, 'busy' if another copy is starting, otherwise 'start'.
+
+    'start' means this process now holds the single-instance lock and should bind the server.
+    """
+    found = running_instance()
+    if found:
+        return "open", found
+    lock = InstanceLock(config.APP_DIR / "instance.lock")
+    if not lock.acquire():
+        found = running_instance(tries=wait_tries, pause=pause)
+        if found:
+            return "open", found
+        return "busy", ("Input Overlay looks like it is already starting. "
+                        "If nothing opened, quit the other copy from the tray icon and start this one again.")
+    found = running_instance()
+    if found:
+        lock.release()
+        return "open", found
+    global _held_lock
+    _held_lock = lock
+    return "start", None
+
+
+def release_instance():
+    """Drop the single-instance lock. The running program keeps it; tests give it back."""
+    global _held_lock
+    if _held_lock is not None:
+        _held_lock.release()
+        _held_lock = None
+
+
+def may_pick_port(args):
+    """An explicit --port is a promise, and a second PC cannot follow the local redirect file, so neither may move."""
+    if getattr(args, "port_explicit", False):
+        return False
+    if getattr(args, "allow_lan", None):
+        return False
+    return True
+
+
+def address_in_use(exc):
+    """True for 'this port is taken' on Linux (EADDRINUSE) and Windows (WSAEADDRINUSE, 10048)."""
+    if not isinstance(exc, OSError):
+        return False
+    if exc.errno == errno.EADDRINUSE:
+        return True
+    return getattr(exc, "winerror", None) == 10048
+
+
+def port_taken_message(args):
+    port = args.port
+    if getattr(args, "allow_lan", None):
+        return (f"Port {port} is already in use. With LAN access on, Input Overlay will not pick another port: "
+                f"the other PC has this port in its Browser Source address and cannot follow the local redirect file. "
+                f"Free the port, or start again with a different --port.")
+    if getattr(args, "port_explicit", False):
+        return (f"Port {port} is already in use. You set it with --port, so Input Overlay will not pick another port. "
+                f"Free the port, or leave --port off and the program will choose a free one. "
+                f"OBS can keep using the local file address.")
+    return f"Port {port} is already in use."
+
+
+def socket_port(site):
+    """The port the listening socket actually got, read back after bind (port 0 is not a real port)."""
+    socks = site._server.sockets if site._server is not None else None
+    if not socks:
+        raise RuntimeError("the server started without a socket")
+    port = socks[0].getsockname()[1]
+    if not port:
+        raise RuntimeError("the server started but the socket has no port")
+    return port
+
+
+def open_listen_socket(host, port):
+    """A bound, listening socket. Port 0 lets the OS pick a free one; the real port is on the socket afterwards."""
+    family = socket.AF_INET6 if host and ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if sys.platform != "win32":
+            # The same default asyncio uses on Unix, so a restart can bind again once the old socket is gone.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.listen(128)
+        sock.setblocking(False)                    # the event loop requires this when it is handed a socket
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def choose_listen_socket(args):
+    """The socket we will serve on: the requested port, or a free one when that port is taken and we may move."""
+    try:
+        return open_listen_socket(args.host, args.port)
+    except OSError as e:
+        if not address_in_use(e):
+            raise
+        if not may_pick_port(args):
+            raise SystemExit(port_taken_message(args)) from None
+        return open_listen_socket(args.host, 0)
+
+
+def build_app(args):
     app = web.Application(middlewares=[security_headers, guard])
     app[CONFIG] = config.shared()
     app[THEMES] = themes.Themes(ROOT / "themes")
@@ -2051,7 +2442,8 @@ async def main(args):
                     web.get("/index.html", static_page("index.html")), web.get("/settings.html", static_page("settings.html")),
                     web.get("/ws", ws_handler), web.get("/api/presets", api_list), web.put("/api/settings", api_put_settings),
                     web.get("/api/themes", api_themes), web.post("/api/themes/open", api_open_themes),
-                    web.get("/api/update", api_update), web.post("/api/update/check", api_update_check), web.get("/api/lan", api_lan),
+                    web.get("/api/update", api_update), web.post("/api/update/check", api_update_check),
+                    web.get("/api/id", api_id), web.get("/api/lan", api_lan),
                     web.get("/themes/{id}/{path:.+}", theme_file),
                     web.put("/api/presets/{name}", api_put), web.delete("/api/presets/{name}", api_delete),
                     web.route("*", "/api/switch", api_switch), web.route("*", "/api/switch/{name}", api_switch),
@@ -2059,12 +2451,70 @@ async def main(args):
                     web.route("*", "/api/gyro", api_gyro), web.route("*", "/api/gyro/{kind}", api_gyro),
                     web.route("*", "/api/gyro/{kind}/{action}", api_gyro)])
     app.router.add_static("/", ROOT)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, args.host, args.port, ssl_context=LAN["ssl"]).start()
+    return app
 
+
+async def start_site(args):
+    """Check the network options, bind (with the free-port fallback), and write the OBS redirect file.
+
+    The port is read off the socket before the server starts answering, and stored for URLs, /api/id, the CSP
+    and the Host guard. Returns the runner. The caller closes it. On any failure the runner is closed here,
+    so a taken --port does not leave a socket behind.
+    """
+    problem = lan_setup(args)
+    if problem:
+        raise SystemExit(problem)
+    token = secrets.token_hex(16)
+    sock = choose_listen_socket(args)
+    # getsockname is the port the OS actually assigned. Port 0 above is never this value.
+    port = sock.getsockname()[1]
+    runner = None
+    try:
+        app = build_app(args)
+        app[INSTANCE_TOKEN] = token
+        app[BOUND_PORT] = port
+        LAN["port"] = port
+        args.port = port
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.SockSite(runner, sock, ssl_context=LAN["ssl"])
+        await site.start()
+        # Read it again from the serving socket, in case the loop reported a different one.
+        serving = socket_port(site)
+        if serving != port:
+            app[BOUND_PORT] = serving
+            LAN["port"] = serving
+            args.port = serving
+            port = serving
+        scheme = "https" if LAN["ssl"] else "http"
+        write_obs_redirect(port, scheme, token)
+    except BaseException:
+        if runner is not None:
+            with contextlib.suppress(Exception):
+                await runner.cleanup()
+        else:
+            with contextlib.suppress(OSError):
+                sock.close()
+        raise
+    return runner
+
+
+def _start_input_threads(args):
+    if sys.platform == "win32":
+        keyboard.Listener(on_press=on_press, on_release=on_release, win32_event_filter=kb_filter).start()
+        mouse.Listener(on_click=on_click, on_scroll=on_scroll).start()
+        threading.Thread(target=raw_mouse_thread, daemon=True).start()
+    else:
+        threading.Thread(target=linux_input_thread, daemon=True).start()
+    threading.Thread(target=gamepad_thread, args=(args.pad,), daemon=True).start()
+
+
+def _print_banner(args):
     scheme = "https" if LAN["ssl"] else "http"
-    print(f"Input Overlay running.\n  Settings: {scheme}://{'127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host}:{args.port}/settings  (copy each preset's OBS URL from there)")
+    shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    print(f"Input Overlay running.\n"
+          f"  Settings: {scheme}://{shown}:{args.port}/settings\n"
+          f"  OBS file: {obs_file_url()}  (use this as the Browser Source; it follows the port)")
     if LAN["networks"]:
         print(f"LAN access is ON. Allowed: {', '.join(str(n) for n in LAN['networks'])}. Other PCs open one of these links (they carry the secret):")
         for h in local_addresses(args.host):
@@ -2072,10 +2522,39 @@ async def main(args):
         if not LAN["ssl"]:
             print("  The traffic is not encrypted: use a direct cable, a VPN or --tls-cert/--tls-key if others share your network (see the README).")
     print("Press Ctrl+C to stop.")
+
+
+async def serve(args):
+    """Bind, capture input, and serve until cancelled. Does not decide whether another copy is already running."""
+    global _site_runner
+    _site_runner = await start_site(args)
+    hub.loop = asyncio.get_running_loop()
+    hub.queue = asyncio.Queue()
+
+    def quiet_resets(loop, context):
+        """A browser or OBS dropping its connection makes Windows' asyncio log a ConnectionResetError traceback every time: nothing to act on."""
+        if not isinstance(context.get("exception"), ConnectionResetError):
+            loop.default_exception_handler(context)
+    hub.loop.set_exception_handler(quiet_resets)
+
+    _start_input_threads(args)
+    _print_banner(args)
+    ready = getattr(args, "ready", None)
+    if ready is not None:
+        ready.set()
     tasks = [broadcaster(), motion_flusher(), update_checker()]
     if sys.platform == "win32":
         tasks.append(stuck_key_sweeper())             # Windows hooks can miss a key-up; XInput2 on Linux reports every release
     await asyncio.gather(*tasks)
+
+
+async def main(args):
+    action, info = claim_instance()
+    if action == "open":
+        raise SystemExit("already-running " + info)
+    if action == "busy":
+        raise SystemExit(info)
+    await serve(args)
 
 
 if __name__ == "__main__":
