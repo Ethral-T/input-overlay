@@ -2,17 +2,22 @@
 
 Starts the capture/web server in a background thread and shows a system-tray icon:
   click / "Open settings"  -> settings page in your browser
+  "Running on port N"      -> the port the server actually bound (greyed out)
   "Active preset"          -> switch which preset the base OBS URL shows
-  "Copy OBS URL"           -> copies the base Browser Source URL
+  "Copy OBS URL"           -> copies the http Browser Source URL on that port
+  "Copy OBS file path"     -> copies the file:/// address OBS should keep
   "Open themes folder"     -> where you drop extra themes
   "Start with Windows"     -> toggles autostart for the current user
   "Quit"
+
+A second launch does not look at the port. It asks the copy that is already running
+(the redirect file says which port, and /api/id has to answer as this program) and
+opens Settings. A different program sitting on the usual port is not that copy.
 """
 import argparse
 import asyncio
 import contextlib
 import os
-import socket
 import subprocess
 import sys
 import threading
@@ -83,18 +88,6 @@ def _warn_tray_menu(pystray):
     elif module.endswith("._gtk"):
         print("[tray] using the GTK status icon. On GNOME that icon is hidden; "
               "install AppIndicator and enable the AppIndicator extension so the menu is visible.")
-
-
-def port_in_use(host, port):
-    # A server bound to a wildcard address answers on loopback; connecting to "0.0.0.0" itself fails on Windows,
-    # which would make this look like "not running" (breaking the already-running check and the start-up wait).
-    if host in ("0.0.0.0", ""):
-        host = "127.0.0.1"
-    elif host == "::":
-        host = "::1"
-    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as s:
-        s.settimeout(0.3)
-        return s.connect_ex((host, port)) == 0
 
 
 def copy_to_clipboard(text):
@@ -196,48 +189,83 @@ def set_autostart(on):
                 pass
 
 
+def _tell_user(problem):
+    """A windowed program has no console: print it, and on Windows show it in a message box too."""
+    print(problem)
+    with contextlib.suppress(Exception):
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, problem, "Input Overlay", 0x10)
+
+
+def _open_settings(base):
+    webbrowser.open(base.rstrip("/") + "/settings")
+
+
 # ---- main ----------------------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Input Overlay")
     server.add_network_args(ap)
     args = ap.parse_args()
     problem = server.lan_setup(args)
-    if problem:                                   # a windowed program has no console: say it where it can be seen
-        print(problem)
-        with contextlib.suppress(Exception):
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(0, problem, "Input Overlay", 0x10)
+    if problem:
+        _tell_user(problem)
         return
+
+    # Already running means THIS program answered /api/id on the port in the redirect file.
+    # A foreign program on the usual port is not that, and must not send us into Settings and quit.
+    action, info = server.claim_instance()
+    if action == "open":
+        print(f"Input Overlay is already running; opening settings ({info})")
+        _open_settings(info)
+        return
+    if action == "busy":
+        _tell_user(info)
+        return
+
     scheme = "https" if server.LAN["ssl"] else "http"
-    base = f"{scheme}://{args.host if args.host not in ('0.0.0.0', '::') else '127.0.0.1'}:{args.port}"
-
     first_run = not config.CONFIG_PATH.exists()
-
-    if port_in_use(args.host, args.port):
-        # Already running (or something else owns the port): just surface the settings page.
-        print(f"port {args.port} already in use; opening settings")
-        webbrowser.open(base + "/settings")
-        return
+    ready = threading.Event()
+    args.ready = ready
+    holder = {"error": None}
 
     def run_server():
         try:
-            asyncio.run(server.main(args))
+            # claim_instance already decided we are the one copy, so serve() must not claim again.
+            asyncio.run(server.serve(args))
+        except SystemExit as e:
+            holder["error"] = e.code if isinstance(e.code, str) else "The server stopped."
         except Exception as e:  # noqa: BLE001
             print("server crashed:", repr(e))
             os._exit(1)
+        finally:
+            ready.set()
 
     threading.Thread(target=run_server, daemon=True).start()
-    for _ in range(50):                       # wait for the port to come up
-        if port_in_use(args.host, args.port):
-            break
-        time.sleep(0.1)
+    if not ready.wait(15):
+        _tell_user("Input Overlay did not start in time.")
+        return
+    if holder["error"]:
+        text = holder["error"]
+        prefix = "already-running "
+        if text.startswith(prefix):
+            print(text)
+            _open_settings(text[len(prefix):])
+            return
+        _tell_user(text)
+        sys.exit(1)
 
+    shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    base = f"{scheme}://{shown}:{args.port}"
+    run_tray(base, first_run, args)
+
+
+def run_tray(base, first_run, args):
     import pystray
     from appicon import make_icon
     _warn_tray_menu(pystray)
 
     def open_settings(*_):
-        webbrowser.open(base + "/settings")
+        _open_settings(base)
 
     cfg = config.shared()                      # same object the server uses, so the menu is always current
 
@@ -268,9 +296,11 @@ def main():
     menu = pystray.Menu(
         pystray.MenuItem(lambda item: f"Update available: {server.update_snapshot()['latest']}", open_update_page,
                          visible=lambda item: server.update_snapshot()["available"]),
+        pystray.MenuItem(lambda item: f"Running on port {args.port}", None, enabled=False),
         pystray.MenuItem("Open settings", open_settings, default=True),
         pystray.MenuItem("Active preset", pystray.Menu(active_items)),
         pystray.MenuItem("Copy OBS URL", lambda *_: copy_to_clipboard(base + "/")),
+        pystray.MenuItem("Copy OBS file path", lambda *_: copy_to_clipboard(server.obs_file_url())),
         pystray.MenuItem("Copy URL pinned to a preset", pystray.Menu(pinned_items)),
         pystray.MenuItem("Open themes folder", open_themes_folder),
         pystray.Menu.SEPARATOR,
@@ -279,12 +309,13 @@ def main():
         pystray.MenuItem("Quit", quit_app),
     )
     icon = pystray.Icon(APP_NAME, make_icon(64), "Input Overlay", menu)
+
     def after_start(icon):
         icon.visible = True
         if first_run:
             open_settings()
         try:
-            icon.notify("Running. Right-click the tray icon to open settings or copy an OBS URL.", "Input Overlay")
+            icon.notify(f"Running on port {args.port}. Right-click the tray icon to copy the OBS file path.", "Input Overlay")
         except Exception:  # noqa: BLE001 - notifications are best-effort
             pass
 

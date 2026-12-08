@@ -182,13 +182,18 @@
       <span class="muted" id="liveNote"></span>
     </div>
     <div class="row urlrow" style="margin-top:14px">
-      <div class="lbl">OBS URL<br>(shows the active preset)</div><div class="url" id="urlBase"></div><button data-copy="urlBase">Copy</button>
+      <div class="lbl">OBS file<br>(use this in OBS)</div><div class="url" id="urlFile">…</div><button data-copy="urlFile">Copy</button>
+    </div>
+    <div class="muted" id="urlFileNote" style="margin-top:8px"></div>
+    <div class="row urlrow">
+      <div class="lbl">OBS URL<br>(this port)</div><div class="url" id="urlBase"></div><button data-copy="urlBase">Copy</button>
     </div>
     <div class="row urlrow">
       <div class="lbl">Pinned to this preset<br>(ignores switching)</div><div class="url" id="url"></div><button data-copy="url">Copy</button>
     </div>
-    <div class="muted" style="margin-top:8px">In OBS add a <b>Browser Source</b> with the first URL and it follows whichever preset is active; switch from here,
-      the tray icon, or a Stream Deck button (below). Changes you make here apply to running sources immediately.</div>
+    <div class="muted" style="margin-top:8px">In OBS add a <b>Browser Source</b> with the <b>OBS file</b> address. It follows the active preset, and it keeps
+      working if this program has to move to another port. Add <code>?preset=…</code> to that file address to pin one preset. The http addresses are the
+      same overlay on the port this program is using right now. Changes you make here apply to running sources immediately.</div>
   </div>
 
   <div class="card" id="lanCard" hidden>
@@ -659,6 +664,15 @@ $('useLargest').onclick = () => { custom = null; try { localStorage.removeItem('
 $('useThis').onclick = () => { const t = sizes[cur.name]; if (t) { $('srcW').value = t.w; $('srcH').value = t.h; setCustom(); } };
 
 const urlFor = name => `${location.origin}/?preset=${encodeURIComponent(name)}`;
+// The file lives in the settings folder. /api/id is this program: it reports that path and the port the socket bound.
+async function showObsFile() {
+  try {
+    const d = await (await fetch('/api/id')).json();
+    if (d.obsFile) $('urlFile').textContent = d.obsFile;
+    if (d.port) $('urlFileNote').textContent = 'Running on port ' + d.port + '.';
+  } catch (e) { /* the row stays as a placeholder if the call fails */ }
+}
+showObsFile();
 function renderUrl() {
   $('urlBase').textContent = `${location.origin}/`;
   $('url').textContent = urlFor(cur.name);

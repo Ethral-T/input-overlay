@@ -105,7 +105,7 @@ flowchart LR
     CFG[("config.json<br/>in %APPDATA%")]
     APP <--> CFG
   end
-  APP -->|"overlay page + live inputs<br/>(WebSocket)"| OBS["OBS Browser Source<br/>transparent background"]
+    APP -->|"overlay page + live inputs<br/>(WebSocket)"| OBS["OBS Browser Source<br/>local obs-overlay.html"]
   SD["Stream Deck / hotkey<br/>/api/switch/2"] -->|"HTTP GET"| APP
   APP -. "only if you allow it" .-> OBS2["OBS on a second PC"]
 ```
@@ -115,7 +115,7 @@ flowchart LR
 <br>
 
 - **The program** is a Python app packed into `InputOverlay.exe`. It reads the keyboard and mouse with a system-wide hook and controllers through SDL3 (XInput as a fallback, `libusb` for GameCube adapters and the Switch 2 Pro), and serves the overlay page and Settings itself.
-- **The overlay is a web page.** OBS loads `http://127.0.0.1:8765/` and gets inputs live over a WebSocket, so a preset switch or a setting change shows up instantly.
+- **The overlay is a web page.** OBS loads a small file in your settings folder (`obs-overlay.html`). That file sends the browser to `http://127.0.0.1:<port>/`, and OBS gets inputs live over a WebSocket, so a preset switch or a setting change shows up instantly. The usual port is 8765. If something else is already using it, the program picks a free port and rewrites the file, so the Browser Source stays the same.
 - **Only your PC can connect** unless you start it with `--allow-lan`, and web pages on other sites are refused. See [Security and privacy](#-security-and-privacy).
 - **Your settings** are in `%APPDATA%\InputOverlay\config.json` (a damaged file is kept as `config.bad`), with `log.txt` next to it.
 - **Nothing is sent anywhere.** The update check is off until you turn it on, and then it only asks GitHub which release is newest.
@@ -167,7 +167,7 @@ sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1
 
 Copy URL uses `wl-copy` only when `WAYLAND_DISPLAY` is set. On X11 it uses `xclip` or `xsel`, including when `wl-copy` happens to be installed.
 
-Settings are stored in `$XDG_CONFIG_HOME/InputOverlay` (or `~/.config/InputOverlay`). If `~/InputOverlay/config.json` or `~/InputOverlay/themes` is already there, that directory is kept so an older install is not orphaned. `INPUT_OVERLAY_HOME` overrides the location. Start at login writes `$XDG_CONFIG_HOME/autostart/input-overlay.desktop` (`~/.config/autostart` when that variable is unset). An entry with `Hidden=true` is treated as off.
+Settings are stored in `$XDG_CONFIG_HOME/InputOverlay` (or `~/.config/InputOverlay`). The OBS file `obs-overlay.html` is in that same folder. If `~/InputOverlay/config.json` or `~/InputOverlay/themes` is already there, that directory is kept so an older install is not orphaned. `INPUT_OVERLAY_HOME` overrides the location. Start at login writes `$XDG_CONFIG_HOME/autostart/input-overlay.desktop` (`~/.config/autostart` when that variable is unset). An entry with `Hidden=true` is treated as off.
 
 `python server.py` and `python app.py` from a terminal print to that terminal. `log.txt` in the config directory is written only when there is no console (`stdout` or `stderr` is missing) or the app is the packaged program. A Linux terminal session does not create `log.txt`.
 
@@ -187,17 +187,28 @@ Many desktops already tag `js*` this way. Replug the device after the rule is in
 
 ## 🎬 Set it up in OBS
 
-1. In **Settings** (click the tray icon, or open `http://127.0.0.1:8765/settings`), pick a preset or make your own.
+1. In **Settings** (click the tray icon), pick a preset or make your own.
    - Click keys to hide or show them, or drag across several. The quick-select buttons (All, None, Letters, Digits, WASD and so on) do it in bulk.
    - Turn the numpad, mouse and controller on or off, then choose the highlight colour, size and theme.
-2. In OBS, add a **Browser Source** with the URL `http://127.0.0.1:8765/`.
+2. In OBS, add a **Browser Source**. Use the **OBS file** address shown in Settings (the tray copies it with **Copy OBS file path**). It looks like `file:///C:/Users/…/AppData/Roaming/InputOverlay/obs-overlay.html`.
 3. Type the width and height that Settings shows under **OBS source** into the source's Width and Height boxes.
 
-The source follows your **active preset**, so you never edit the URL again. Changes in Settings and preset switches show up
-instantly, with no reload. To pin a source to one preset (for example a controller-only source on a second scene), use
-`http://127.0.0.1:8765/?preset=<name>`.
+That file is a tiny page the program rewrites every time it starts. It sends OBS on to the overlay, and it copies `?preset=…`, `?theme=…` and any other options across, so a source pinned to one preset keeps that pin.
 
-The tray menu lets you open settings, change the active preset, copy the OBS URL (or one pinned to a preset), open the themes folder, start with Windows (or at login on Linux), and quit.
+The plain address `http://127.0.0.1:8765/` still works while the program is on port 8765, which is the usual port. If something else is already using 8765, the program picks another free port and the file follows it, so you do not edit the Browser Source. The tray has a greyed line, **Running on port N**, with the port it actually got. Settings shows the same file path and that port.
+
+Two cases do **not** pick another port. A second computer cannot read this file, and an explicit port is the one you asked for:
+
+- You started the program with `--port` (even if the number is 8765).
+- LAN access is on (`--allow-lan`), for two-PC streaming.
+
+If that port is taken, the program stops and tells you, instead of quietly moving. Free the port, or choose a different `--port`.
+
+The source follows your **active preset**, so you never edit the URL again. Changes in Settings and preset switches show up
+instantly, with no reload. To pin a source to one preset (for example a controller-only source on a second scene), add
+`?preset=<name>` to the file address. `http://127.0.0.1:8765/?preset=<name>` does the same while the program is on that port.
+
+The tray menu lets you open settings, see the port, change the active preset, copy the OBS file path, copy the OBS URL (or one pinned to a preset), open the themes folder, start with Windows (or at login on Linux), and quit.
 Presets are stored in `%APPDATA%\InputOverlay\config.json` on Windows. On Linux they are in `~/.config/InputOverlay` unless an older `~/InputOverlay` is already present; see [Linux](#-linux). On Windows the log is `log.txt` next to the config. On Linux that file is written only when the process has no console, or when it is packaged; a terminal run prints to the terminal instead.
 
 ### Position and size
@@ -228,7 +239,7 @@ every URL with a Copy button.
 | `/api/gyro/on`, `/api/gyro/off`, `/api/gyro/toggle` | Both gyro displays together |
 | `/api/gyro` | Report the gyro state |
 
-All URLs start with `http://127.0.0.1:8765`. Requests that a browser marks as cross-site are rejected, so a web page can't change your preset.
+All URLs start with `http://127.0.0.1` and the port the program is using right now (8765, unless that port was taken or you chose another). Settings lists every one. If the port changes, copy them again from Settings. Requests that a browser marks as cross-site are rejected, so a web page can't change your preset.
 
 ## 🎮 Controllers
 
@@ -324,6 +335,7 @@ Every setting can also be overridden in the Browser Source URL, for example `htt
 - **Keys don't show in a game:** games running as administrator can block input hooks from a normal program. Run Input Overlay as administrator too.
 - **The controller isn't detected:** add `?debug=1` to the URL to see what the program detects and which inputs it receives.
 - **The overlay is blank in OBS after starting the PC:** the overlay page is served by the Input Overlay program itself, so if OBS starts before it (for example when both start with Windows) the Browser Source loads nothing and does not retry on its own. Start Input Overlay first, or tick the Browser Source option **Refresh browser when scene becomes active**, or right-click the source, Properties, **Refresh cache of current page**.
+- **OBS still shows the old port, or a blank page, after the program had to move:** the Browser Source should be the file address, not a fixed `http://127.0.0.1:8765/`. If it is already the file, right-click the source, Properties, **Refresh cache of current page**, so OBS reads the rewritten file.
 - **Numpad digits don't light:** they only report while NumLock is on. Numpad Enter lights its own key, separate from the main Enter.
 
 ## 🔔 Updates
@@ -345,7 +357,7 @@ in layers:
    know the port and the secret. A whole network such as `10.0.0.0/8` is not accepted: the widest allowed is a `/24`.
 2. **A secret link.** The first time, the program makes a long random secret and saves it in `%APPDATA%\InputOverlay\lan-token.txt` (delete the file
    for a new one). Settings then shows a "Another PC (LAN access)" card with the link to put in the streaming PC's OBS Browser Source:
-   `http://192.168.0.10:8765/?token=…`. The first load leaves a cookie, so everything the page does afterwards is covered too. Treat the link like a
+   `http://192.168.0.10:8765/?token=…`. The port in that link is the one you started with. With `--allow-lan` the program will not switch ports if that port is taken, because the streaming PC cannot follow the local redirect file. The first load leaves a cookie, so everything the page does afterwards is covered too. Treat the link like a
    password. This PC itself never needs the secret.
 3. **Guessing doesn't work.** An address that sends ten wrong secrets in a minute is shut out for five minutes.
 
@@ -429,9 +441,9 @@ Release tags are `v` plus the number in `version.py`; the build refuses a tag th
 To develop, run `python server.py` for the server in a console with no tray icon. Options: `--port 8765`, `--host 127.0.0.1`, `--pad N` (which controller to use when several are
 connected), and the LAN options described under *Two-PC streaming*.
 
-**Command-line options.** `InputOverlay.exe` takes the same options as `server.py`: `--port N` (use a different port, for example if
-something else already uses 8765), `--host` (default `127.0.0.1`), `--pad N`, and for two-PC streaming `--allow-lan ADDRESS` plus optionally `--tls-cert` and `--tls-key`. If you change the port, use it in the OBS Browser Source
-URL and in your Stream Deck URLs too (for example `http://127.0.0.1:8800/`).
+**Command-line options.** `InputOverlay.exe` takes the same options as `server.py`: `--port N`, `--host` (default `127.0.0.1`), `--pad N`, and for two-PC streaming `--allow-lan ADDRESS` plus optionally `--tls-cert` and `--tls-key`.
+
+If you leave `--port` off, the program tries 8765 and, when that port is taken, chooses a free one. Point OBS at the file address (see [Set it up in OBS](#-set-it-up-in-obs)); it follows the port. If you pass `--port`, that port is required: when it is taken the program stops with a message and does not choose another. The same is true with `--allow-lan`, because the other PC's Browser Source has the port in it and cannot follow the local file. Stream Deck and other HTTP buttons use the http address on the current port; copy them again from Settings if the port changed. When you do pass `--port` and it is free, use that port in the http address (for example `http://127.0.0.1:8800/`).
 
 **Tests.** `pip install -r requirements-test.txt`, then `python -m pytest tests`. The things that need a real keyboard, controller, OBS or a second PC are listed in [docs/TESTING.md](docs/TESTING.md).
 

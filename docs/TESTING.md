@@ -95,6 +95,10 @@ Needs a second PC (or a phone/tablet browser) on the same network.
       starts with the starter presets.
 - [ ] **OBS before the app:** start OBS first (blank Browser Source), then the app: the overlay connects by itself and shows the current preset.
 - [ ] **A frozen OBS source** (pause the Browser Source's scene or suspend the browser tab) does not make the other overlay pages lag or stop.
+- [ ] With the usual port free: the tray shows that port, Settings shows the OBS file path, and a Browser Source pointed at that file shows the overlay (including `?preset=` on the file address).
+- [ ] With another program holding the usual port: the app still starts, the tray shows a different port, the same file path still shows the overlay, and it does not open Settings and quit as if it were already running.
+- [ ] Starting a second copy opens Settings on the copy that is already running and does not start a second server.
+- [ ] `--port` with a port that is taken shows an error and does not choose another port. The same with `--allow-lan` and a taken port.
 - [ ] `--host 0.0.0.0 --allow-lan ...` then starting a second copy opens Settings instead of failing to bind.
 - [ ] `log.txt` stays small (it trims itself) and is not full of "connection reset" errors.
 - [ ] `?scale=99`, `?sens=abc`, `?controller=foo`, `?accent=orange`, `?accent=f43f5e`, `?pads=9` are all handled (clamped or ignored), and
